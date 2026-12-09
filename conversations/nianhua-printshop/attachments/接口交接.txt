@@ -1,0 +1,104 @@
+最终接线：
+- `python3 server.py` 默认监听 `8847`，仅用标准库；静态文件根目录为项目根下 `public/`，SQLite 数据库为 `data/prints.sqlite3`。
+- 公共只读比对件 `HN-DEMO-01` 自动预置：`revision=2`，`artwork_version="m4-v1"`，第一版只有墨线（`dx_mm=0`），第二版只有朱红（`dx_mm=10`），没有槐黄。
+- 用户通过 `POST /api/prints` 新建自己的印样；落版、撤销、幂等重试均记录在 SQLite 事务中。
+- `artwork_version` 新建时可省略，稳定默认 `"m4-v1"`；新建、查询、落版、撤销响应均返回该值。
+- 实印版本号取“历史实印最大 `version + 1`”，撤销只消耗 `revision`；撤销不修改既有实印记录。GET 分开返回 `versions` 与 `events`，前端按 `revision` 合并升序重放。
+
+纸面 300 × 400 mm，原点左上，X 向右，Y 向下；一格 = 10 mm。每次实际落一块版，则 plates 只提交该块。
+
+
+
+---
+
+### 请求体契约
+
+**新建印样** — `POST /api/prints`
+
+`artwork_version` 可省略，默认稳定值 `"m4-v1"`。新建时不接受色版或版本数据。
+
+```json
+{}
+```
+
+或：
+
+```json
+{"artwork_version":"m4-v1"}
+```
+
+成功：
+
+```json
+{"ok":true,"print":{"id":"HN-000001","revision":0,"artwork_version":"m4-v1","created_at":"2026-01-01T00:00:00.000Z","versions":[],"events":[]}}
+```
+
+**落版** — `POST /api/prints/{id}/versions`
+
+```json
+{
+  "version": 1,
+  "plates": [
+    {
+      "plate_id": "墨线",
+      "dx_mm": 0,
+      "dy_mm": 0,
+      "rotation_deg": 0,
+      "force": 0.8,
+      "passes": 1,
+      "texture_seed": 42,
+      "peel": {"corner": "top_left", "angle_deg": 35}
+    },
+    {
+      "plate_id": "朱红",
+      "dx_mm": 10,
+      "dy_mm": 0,
+      "rotation_deg": 0,
+      "force": 0.8,
+      "passes": 1,
+      "texture_seed": 42,
+      "peel": {"corner": "top_left", "angle_deg": 35}
+    }
+  ]
+}
+```
+
+成功：
+
+```json
+{"ok":true,"print":{"id":"HN-000001","revision":1,"artwork_version":"m4-v1","version":1,"replayed":false}}
+```
+
+同一 `version`、同一内容重复提交：HTTP 200，返回当前 `revision`，`replayed:true`，不新增记录。同一 `version`、不同内容：HTTP 409 `VERSION_CONFLICT`。下一个实印号始终为历史实印最大号加一；例如已落 1、2，撤 2 后应提交 `version:3`。
+
+**撤销** — `POST /api/prints/{id}/undo`
+
+```json
+{"expected_revision":2}
+```
+
+成功：
+
+```json
+{"ok":true,"print":{"id":"HN-000001","revision":3,"artwork_version":"m4-v1","undo":{"version":3,"undo_version":2}}}
+```
+
+只撤销最近仍生效的实印；不改旧实印记录。`expected_revision` 不匹配返回 409 `REVISION_CONFLICT`。
+
+**错误统一格式**（HTTP 400/403/404/405/409/500）：
+
+```json
+{"ok":false,"error":{"code":"BAD_REQUEST","message":"请求体必须是合法 JSON"}}
+```
+
+**查询** — `GET /api/prints/{id}`：`versions` 只含实印，`events` 只含撤销；前端将两数组按 `revision` 升序合并重放。演示件两版分别位于 revision 1、2，`revision=2`、`events=[]`。
+
+---
+
+### M4 需求原文
+
+> 第一眼是一尾弓背大鲤，从两片大莲叶间回旋而出，鱼眼正对画心。  
+> 三块色版都在同一角留缺口；拇指压住纸角，拖动时让缺口咬住纸角，再微调到纹样重合。  
+> 揭纸先掀一角，墨线先露，错位的朱红、槐黄才带着色边翻出来。
+>
+> 给 Step 5：保存印样号、画稿版本和逐版操作；每版含色版ID、位移/旋转、力度、次数、纹理种子、揭纸动作，撤销记为事件。创建返回印样号；按号查询返回完整序列和修订号，供另一浏览器从白纸重放。
